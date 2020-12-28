@@ -61,6 +61,8 @@ static const struct of_device_id dsi_display_dt_match[] = {
 	{}
 };
 
+static unsigned int cur_refresh_rate = 60;
+
 struct dsi_display *primary_display;
 
 static void dsi_display_mask_ctrl_error_interrupts(struct dsi_display *display,
@@ -4376,6 +4378,7 @@ static int dsi_display_dfps_update(struct dsi_display *display,
 
 	panel_mode = display->panel->cur_mode;
 	memcpy(panel_mode, dsi_mode, sizeof(*panel_mode));
+	WRITE_ONCE(cur_refresh_rate, panel_mode->timing.refresh_rate);
 	/*
 	 * dsi_mode_flags flags are used to communicate with other drm driver
 	 * components, and are transient. They aren't inherently part of the
@@ -7807,6 +7810,11 @@ int dsi_display_pre_commit(void *display,
 	return rc;
 }
 
+unsigned int dsi_panel_get_refresh_rate(void)
+{
+	return READ_ONCE(cur_refresh_rate);
+}
+
 int dsi_display_enable(struct dsi_display *display)
 {
 	int rc = 0;
@@ -7821,6 +7829,7 @@ int dsi_display_enable(struct dsi_display *display)
 		pr_err("no valid mode set for the display");
 		return -EINVAL;
 	}
+	WRITE_ONCE(cur_refresh_rate, display->panel->cur_mode->timing.refresh_rate);
 	SDE_EVT32(SDE_EVTLOG_FUNC_ENTRY);
 
 	/* Engine states and panel states are populated during splash
