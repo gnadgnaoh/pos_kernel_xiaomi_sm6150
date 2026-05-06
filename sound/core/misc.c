@@ -238,13 +238,15 @@ void snd_kill_fasync(struct snd_fasync *fasync, int signal, int poll)
 {
 	unsigned long flags;
 
-	if (!fasync || !fasync->on)
+	if (!fasync)
 		return;
 	spin_lock_irqsave(&snd_fasync_lock, flags);
-	fasync->signal = signal;
-	fasync->poll = poll;
-	list_move(&fasync->list, &snd_fasync_list);
-	schedule_work(&snd_fasync_work);
+	if (fasync->on) {
+		fasync->signal = signal;
+		fasync->poll = poll;
+		list_move(&fasync->list, &snd_fasync_list);
+		schedule_work(&snd_fasync_work);
+	}
 	spin_unlock_irqrestore(&snd_fasync_lock, flags);
 }
 EXPORT_SYMBOL_GPL(snd_kill_fasync);
@@ -255,6 +257,7 @@ void snd_fasync_free(struct snd_fasync *fasync)
 		return;
 
 	spin_lock_irq(&snd_fasync_lock);
+	fasync->on = 0;
 	list_del_init(&fasync->list);
 	spin_unlock_irq(&snd_fasync_lock);
 
