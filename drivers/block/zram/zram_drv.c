@@ -1831,15 +1831,27 @@ static ssize_t disksize_store(struct device *dev,
 	struct zcomp *comp;
 	struct zram *zram = dev_to_zram(dev);
 	int err;
+#ifdef CONFIG_ZRAM_SIZE_OVERRIDE
+	static bool zram_size_overridden;
+#endif
 
-        #ifndef CONFIG_ZRAM_SIZE_OVERRIDE
 	disksize = memparse(buf, NULL);
+
+#ifdef CONFIG_ZRAM_SIZE_OVERRIDE
+	/*
+	 * Override the size requested by userspace (fstab zramsize) only on
+	 * the first initialization, so zram can still be resized at runtime
+	 * afterwards (swapoff, reset, write disksize, mkswap, swapon).
+	 */
+	if (!zram_size_overridden) {
+		zram_size_overridden = true;
+		disksize = (u64)SZ_1G * CONFIG_ZRAM_SIZE_OVERRIDE;
+		pr_info("Overriding zram size to %llu MB\n", disksize >> 20);
+	}
+#endif
+
 	if (!disksize)
 		return -EINVAL;
-        #else
-	disksize = (u64)SZ_1G * CONFIG_ZRAM_SIZE_OVERRIDE;
-	pr_info("Overriding zram size to %li", disksize);
-        #endif
 	down_write(&zram->init_lock);
 	if (init_done(zram)) {
 		pr_info("Cannot change disksize for initialized device\n");

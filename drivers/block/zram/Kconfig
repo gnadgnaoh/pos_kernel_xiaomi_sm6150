@@ -97,3 +97,7 @@ config ZRAM_SIZE_OVERRIDE
 	int "zram size to set from kernel"
 	range 1 8
 	default 2
+	help
+	  zram disksize in GiB applied on the first initialization instead
+	  of the size requested by userspace. Later writes to disksize
+	  (after a zram reset) are honoured, so it can be resized at runtime.
