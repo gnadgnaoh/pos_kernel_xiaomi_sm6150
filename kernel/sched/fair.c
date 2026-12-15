@@ -11755,6 +11755,15 @@ static inline void task_tick_uclamp(struct rq *rq, struct task_struct *curr)
 	if (is_ignored && !can_ignore) {
 		uclamp_reset_ignore_uclamp_max(curr);
 		uclamp_rq_inc_id(rq, curr, UCLAMP_MAX);
+		/*
+		 * If @curr's max clamp was the last active one when it got
+		 * ignored, the rq was flagged as idle. Clear the flag now that
+		 * there is an active max clamp again, like
+		 * uclamp_rq_reinc_id() does, or the next enqueue would
+		 * overwrite the rq's clamp values with those of the enqueued
+		 * task.
+		 */
+		rq->uclamp_flags &= ~UCLAMP_FLAG_IDLE;
 	} else if (!is_ignored && can_ignore) {
 		uclamp_set_ignore_uclamp_max(curr);
 		uclamp_rq_dec_id(rq, curr, UCLAMP_MAX);
