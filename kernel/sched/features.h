@@ -1,30 +1,51 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * Only give sleepers 50% of their service deficit. This allows
- * them to run sooner, but does not allow tons of sleepers to
- * rip the spread apart.
+ * Only run entities that are owed service (lag >= 0), the first E in EEVDF.
+ * With this off the pick is plain earliest virtual deadline first. Lag is
+ * still preserved across sleep (PLACE_LAG), so long term service keeps
+ * following the weights, but a task that got slightly ahead of the average
+ * is not held back until the others catch up. That keeps wakeup tails short:
+ * in an 8 CPU qemu run the worst wakeup delay next to CPU hogs stayed around
+ * 4 ms with this off and went up to 6-8 ms with it on. Same default as the
+ * ChromeOS and Spiteful EEVDF kernels.
  */
-#define SCHED_FEAT_GENTLE_FAIR_SLEEPERS 1
+#define SCHED_FEAT_ENFORCE_ELIGIBILITY 0
 
 /*
- * Place new tasks ahead so that they do not starve already running
- * tasks
+ * Using the avg_vruntime, do the right thing and preserve lag across
+ * sleep+wake cycles. EEVDF placement strategy #1, #2 if disabled.
+ *
+ * Keep this on. With it off every wakeup forgives the lag a task built up,
+ * so threads that sleep a lot (pipe or binder style ping-pong) are put back
+ * at the 0-lag point each time: at nice 0 they lose to a CPU hog on the same
+ * CPU (about 14x fewer round trips than CFS in qemu), at nice -10 they
+ * starve it.
  */
-#define SCHED_FEAT_START_DEBIT 1
+#define SCHED_FEAT_PLACE_LAG 1
+
+/*
+ * Give new tasks half a slice to ease into the competition.
+ */
+#define SCHED_FEAT_PLACE_DEADLINE_INITIAL 1
+
+/*
+ * Inhibit (wakeup) preemption until the current task has either matched the
+ * 0-lag point or until is has exhausted it's slice.
+ *
+ * Off: it trades wakeup latency for throughput, which is the wrong way round
+ * for a phone.
+ */
+#define SCHED_FEAT_RUN_TO_PARITY 0
 
 /*
  * Prefer to schedule the task we woke last (assuming it failed
  * wakeup-preemption), since its likely going to consume data we
  * touched, increases cache locality.
+ *
+ * Only honoured while the buddy is eligible, so it must stay off as long as
+ * ENFORCE_ELIGIBILITY is off: the buddy would otherwise always be picked.
  */
-#define SCHED_FEAT_NEXT_BUDDY 1
-
-/*
- * Prefer to schedule the task that ran last (when we did
- * wake-preempt) as that likely will touch the same data, increases
- * cache locality.
- */
-#define SCHED_FEAT_LAST_BUDDY 1
+#define SCHED_FEAT_NEXT_BUDDY 0
 
 /*
  * Consider buddies to be cache hot, decreases the likelyness of a
