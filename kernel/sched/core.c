@@ -877,6 +877,14 @@ static inline void uclamp_idle_reset(struct rq *rq, enum uclamp_id clamp_id,
 	if (!(rq->uclamp_flags & UCLAMP_FLAG_IDLE))
 		return;
 
+	/*
+	 * The flag is about the max clamp. The uclamp_max filter can set it
+	 * while the min clamps of RUNNABLE tasks are still accounted, and
+	 * without RUNNABLE tasks the min clamp is at its default already.
+	 */
+	if (clamp_id != UCLAMP_MAX)
+		return;
+
 	WRITE_ONCE(rq->uclamp[clamp_id].value, clamp_value);
 }
 
