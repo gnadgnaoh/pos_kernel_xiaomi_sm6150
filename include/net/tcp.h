@@ -1215,6 +1215,17 @@ static inline unsigned int tcp_left_out(const struct tcp_sock *tp)
  *	"Packets left network, but not honestly ACKed yet" PLUS
  *	"Packets fast retransmitted"
  */
+static inline u32 tcp_snd_cwnd(const struct tcp_sock *tp)
+{
+	return tp->snd_cwnd;
+}
+
+static inline void tcp_snd_cwnd_set(struct tcp_sock *tp, u32 val)
+{
+	WARN_ON_ONCE((int)val <= 0);
+	tp->snd_cwnd = val;
+}
+
 /* If a retransmit failed due to local qdisc congestion or other local issues,
  * then we may have called tcp_set_skb_tso_segs() to increase the number of
  * segments in the skb without increasing the tx.in_flight. In all other cases,
