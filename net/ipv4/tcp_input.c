@@ -1057,13 +1057,30 @@ static void tcp_verify_retransmit_hint(struct tcp_sock *tp, struct sk_buff *skb)
  * b) Packet has been marked both lost and retransmitted,
  *    and this means we think it was lost again.
  */
-static void tcp_sum_lost(struct tcp_sock *tp, struct sk_buff *skb)
+static bool tcp_sum_lost(struct tcp_sock *tp, struct sk_buff *skb)
 {
 	__u8 sacked = TCP_SKB_CB(skb)->sacked;
 
 	if (!(sacked & TCPCB_LOST) ||
-	    ((sacked & TCPCB_LOST) && (sacked & TCPCB_SACKED_RETRANS)))
+	    ((sacked & TCPCB_LOST) && (sacked & TCPCB_SACKED_RETRANS))) {
 		tp->lost += tcp_skb_pcount(skb);
+		return true;
+	}
+	return false;
+}
+
+/* Tell the congestion control module that skb was marked lost. Called once
+ * the skb carries TCPCB_LOST, as tcp_notify_skb_loss_event() does on newer
+ * kernels.
+ */
+static void tcp_notify_skb_marked_lost(struct tcp_sock *tp,
+				       const struct sk_buff *skb)
+{
+	struct sock *sk = (struct sock *)tp;
+	const struct tcp_congestion_ops *ca_ops = inet_csk(sk)->icsk_ca_ops;
+
+	if (ca_ops->skb_marked_lost)
+		ca_ops->skb_marked_lost(sk, skb);
 }
 
 static void tcp_skb_mark_lost(struct tcp_sock *tp, struct sk_buff *skb)
@@ -1074,18 +1091,23 @@ static void tcp_skb_mark_lost(struct tcp_sock *tp, struct sk_buff *skb)
 		tp->lost_out += tcp_skb_pcount(skb);
 		tcp_sum_lost(tp, skb);
 		TCP_SKB_CB(skb)->sacked |= TCPCB_LOST;
+		tcp_notify_skb_marked_lost(tp, skb);
 	}
 }
 
 void tcp_skb_mark_lost_uncond_verify(struct tcp_sock *tp, struct sk_buff *skb)
 {
+	bool counted;
+
 	tcp_verify_retransmit_hint(tp, skb);
 
-	tcp_sum_lost(tp, skb);
+	counted = tcp_sum_lost(tp, skb);
 	if (!(TCP_SKB_CB(skb)->sacked & (TCPCB_LOST|TCPCB_SACKED_ACKED))) {
 		tp->lost_out += tcp_skb_pcount(skb);
 		TCP_SKB_CB(skb)->sacked |= TCPCB_LOST;
 	}
+	if (counted)
+		tcp_notify_skb_marked_lost(tp, skb);
 }
 
 /* This procedure tags the retransmission queue when SACKs arrive.
@@ -2095,7 +2117,7 @@ void tcp_enter_loss(struct sock *sk)
 	struct sk_buff *skb;
 	bool new_recovery = icsk->icsk_ca_state < TCP_CA_Recovery;
 	bool is_reneg;			/* is receiver reneging on SACKs? */
-	bool mark_lost;
+	bool mark_lost, counted;
 
 	/* Reduce ssthresh if it has not yet been made inside this window. */
 	if (icsk->icsk_ca_state <= TCP_CA_Disorder ||
@@ -2107,9 +2129,6 @@ void tcp_enter_loss(struct sock *sk)
 		tcp_ca_event(sk, CA_EVENT_LOSS);
 		tcp_init_undo(tp);
 	}
-	tp->snd_cwnd	   = 1;
-	tp->snd_cwnd_cnt   = 0;
-	tp->snd_cwnd_stamp = tcp_jiffies32;
 
 	tp->retrans_out = 0;
 	tp->lost_out = 0;
@@ -2134,16 +2153,25 @@ void tcp_enter_loss(struct sock *sk)
 
 		mark_lost = (!(TCP_SKB_CB(skb)->sacked & TCPCB_SACKED_ACKED) ||
 			     is_reneg);
-		if (mark_lost)
-			tcp_sum_lost(tp, skb);
+		counted = mark_lost && tcp_sum_lost(tp, skb);
 		TCP_SKB_CB(skb)->sacked &= (~TCPCB_TAGBITS)|TCPCB_SACKED_ACKED;
 		if (mark_lost) {
 			TCP_SKB_CB(skb)->sacked &= ~TCPCB_SACKED_ACKED;
 			TCP_SKB_CB(skb)->sacked |= TCPCB_LOST;
 			tp->lost_out += tcp_skb_pcount(skb);
+			if (counted)
+				tcp_notify_skb_marked_lost(tp, skb);
 		}
 	}
 	tcp_verify_left_out(tp);
+
+	/* Cut cwnd only now, so that the congestion control module, told
+	 * about each lost skb above, saw the cwnd in use when the timeout
+	 * fired, as with tcp_timeout_mark_lost() on newer kernels.
+	 */
+	tp->snd_cwnd	   = 1;
+	tp->snd_cwnd_cnt   = 0;
+	tp->snd_cwnd_stamp = tcp_jiffies32;
 
 	/* Timeout in disordered state after receiving substantial DUPACKs
 	 * suggests that the degree of reordering is over-estimated.
