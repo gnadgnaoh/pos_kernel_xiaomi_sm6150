@@ -5577,9 +5577,6 @@ enqueue_task_fair(struct rq *rq, struct task_struct *p, int flags)
 	if (p->in_iowait && prefer_idle)
 		cpufreq_update_util(rq, SCHED_CPUFREQ_IOWAIT);
 
-	if (uclamp_is_ignore_uclamp_max(p))
-		uclamp_reset_ignore_uclamp_max(p);
-
 	for_each_sched_entity(se) {
 		if (se->on_rq)
 			break;
@@ -5645,6 +5642,15 @@ static void dequeue_task_fair(struct rq *rq, struct task_struct *p, int flags)
 	int task_sleep = flags & DEQUEUE_SLEEP;
 	int idle_h_nr_running = idle_policy(p->policy);
 	bool was_sched_idle = sched_idle_rq(rq);
+
+	/*
+	 * The max clamp of a task that the uclamp_max filter ignores isn't
+	 * accounted on the rq, so uclamp_rq_dec() has nothing to undo for it.
+	 * Clear the mark here so that the next enqueue evaluates the filter
+	 * afresh.
+	 */
+	if (uclamp_is_ignore_uclamp_max(p))
+		uclamp_reset_ignore_uclamp_max(p);
 
 	/*
 	 * The code below (indirectly) updates schedutil which looks at
