@@ -518,6 +518,7 @@ struct sched_entity {
 
 	struct list_head		group_node;
 	unsigned int			on_rq;
+	unsigned int			rel_deadline;
 
 	u64				exec_start;
 	u64				sum_exec_runtime;
