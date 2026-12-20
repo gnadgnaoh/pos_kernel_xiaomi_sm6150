@@ -4478,6 +4478,37 @@ util_est_dequeue(struct cfs_rq *cfs_rq, struct task_struct *p,
 
 #endif /* CONFIG_SMP */
 
+/*
+ * See PLACE_LAG_DECAY. With delayed dequeue, mainline would have kept the
+ * task queued while it slept, and the average vruntime would have moved
+ * by slept * NICE_0_LOAD / W meanwhile, W being the queue weight with the
+ * task in it. Do that sum at wakeup instead: pay off that much of the debt
+ * and drop what is left over, like DELAY_ZERO does.
+ *
+ * rq_clock() and not rq_clock_task(), since the task may wake up on another
+ * CPU. It also counts IRQ and RT time, which only forgives a little more.
+ */
+static void decay_sleep_lag(struct cfs_rq *cfs_rq, struct sched_entity *se)
+{
+	struct sched_entity *curr = cfs_rq->curr;
+	u64 now = rq_clock(rq_of(cfs_rq));
+	u64 load, slept;
+	s64 credit;
+
+	if ((s64)(now - se->sleep_stamp) <= 0)
+		return;
+
+	/* Any debt is long gone after hours; keeps slept * 1024 in range. */
+	slept = min_t(u64, now - se->sleep_stamp, 1ULL << 44);
+
+	load = cfs_rq->avg_load + scale_load_down(se->load.weight);
+	if (curr && curr->on_rq)
+		load += scale_load_down(curr->load.weight);
+
+	credit = div64_u64(slept * scale_load_down(NICE_0_LOAD), load);
+	se->vlag = min_t(s64, se->vlag + credit, 0);
+}
+
 static void
 place_entity(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags)
 {
@@ -4499,6 +4530,10 @@ place_entity(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags)
 	if (sched_feat(PLACE_LAG) && cfs_rq->nr_running && se->vlag) {
 		struct sched_entity *curr = cfs_rq->curr;
 		long load, weight;
+
+		if (sched_feat(PLACE_LAG_DECAY) && (flags & ENQUEUE_WAKEUP) &&
+		    se->vlag < 0)
+			decay_sleep_lag(cfs_rq, se);
 
 		lag = se->vlag;
 
@@ -4723,6 +4758,8 @@ dequeue_entity(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags)
 	clear_buddies(cfs_rq, se);
 
 	update_entity_lag(cfs_rq, se);
+	if (sched_feat(PLACE_LAG_DECAY) && (flags & DEQUEUE_SLEEP))
+		se->sleep_stamp = rq_clock(rq_of(cfs_rq));
 	if (sched_feat(PLACE_REL_DEADLINE) && !(flags & DEQUEUE_SLEEP)) {
 		se->deadline -= se->vruntime;
 		se->rel_deadline = 1;

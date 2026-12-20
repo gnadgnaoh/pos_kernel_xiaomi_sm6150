@@ -24,6 +24,23 @@
 #define SCHED_FEAT_PLACE_LAG 1
 
 /*
+ * Let negative lag wear off while the task sleeps, at the rate the 0-lag
+ * point would have moved past it, and never let it turn into positive lag.
+ * Mainline gets the same effect from DELAY_DEQUEUE + DELAY_ZERO: a task
+ * that goes to sleep while not eligible stays queued until the average
+ * catches up with it, and its lag is clipped to 0 when it finally leaves.
+ *
+ * Without this a thread that wakes often and runs a little each time, like
+ * an Android UI thread or RenderThread at nice -10, keeps the debt of every
+ * burst and drifts to the negative lag limit. Its wakeup deadline then lands
+ * behind that of the running CPU hog and it waits for the hog's slice to
+ * run out. In an 8 CPU qemu, nice -10 doing 300us of work every 4ms next to
+ * 4 hogs waited 350-400us on average for its wakeup without this and
+ * 190-260us with it, about the same as on CFS.
+ */
+#define SCHED_FEAT_PLACE_LAG_DECAY 1
+
+/*
  * Give new tasks half a slice to ease into the competition.
  */
 #define SCHED_FEAT_PLACE_DEADLINE_INITIAL 1
