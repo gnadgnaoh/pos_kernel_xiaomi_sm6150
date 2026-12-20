@@ -740,11 +740,32 @@ static s64 entity_lag(u64 avruntime, struct sched_entity *se)
 	return clamp(vlag, -limit, limit);
 }
 
-static void update_entity_lag(struct cfs_rq *cfs_rq, struct sched_entity *se)
+/*
+ * Delayed dequeue is there to pay off the negative lag of a task that went to
+ * sleep. While it is delayed that debt must not grow, which it can when tasks
+ * that join the queue move the average back, and with DELAY_ZERO it must not
+ * turn into positive lag either.
+ *
+ * Returns true when se->vlag no longer equals avg_vruntime() - se->vruntime,
+ * because entity_lag() or the clamp above changed it: an entity that stays
+ * queued then has to be put at its new position.
+ */
+static bool update_entity_lag(struct cfs_rq *cfs_rq, struct sched_entity *se)
 {
+	u64 avruntime = avg_vruntime(cfs_rq);
+	s64 vlag = entity_lag(avruntime, se);
+
 	SCHED_WARN_ON(!se->on_rq);
 
-	se->vlag = entity_lag(avg_vruntime(cfs_rq), se);
+	if (se->sched_delayed) {
+		/* The previous vlag is < 0, or se would not be delayed. */
+		vlag = max_t(s64, vlag, se->vlag);
+		if (sched_feat(DELAY_ZERO))
+			vlag = min_t(s64, vlag, 0);
+	}
+	se->vlag = vlag;
+
+	return avruntime - vlag != se->vruntime;
 }
 
 /*
@@ -807,7 +828,11 @@ static int vruntime_eligible(struct cfs_rq *cfs_rq, u64 vruntime)
 
 static int entity_eligible(struct cfs_rq *cfs_rq, struct sched_entity *se)
 {
-	if (!sched_feat(ENFORCE_ELIGIBILITY))
+	/*
+	 * A delayed task stays queued to pay off its debt (DELAY_DEQUEUE): it
+	 * is held to the real rule also with ENFORCE_ELIGIBILITY off.
+	 */
+	if (!sched_feat(ENFORCE_ELIGIBILITY) && !se->sched_delayed)
 		return 1;
 
 	return vruntime_eligible(cfs_rq, se->vruntime);
@@ -930,6 +955,21 @@ static struct sched_entity *pick_eevdf(struct cfs_rq *cfs_rq)
 
 	/* Pick the leftmost entity if it's eligible */
 	if (se && entity_eligible(cfs_rq, se)) {
+		best = se;
+		goto found;
+	}
+
+	/*
+	 * Plain EDF (ENFORCE_ELIGIBILITY off) and the leftmost entity is a
+	 * delayed task that is not eligible yet: go on in deadline order to the
+	 * first entity that may run. Only delayed tasks are passed over.
+	 */
+	if (!sched_feat(ENFORCE_ELIGIBILITY)) {
+		while (se && !entity_eligible(cfs_rq, se)) {
+			struct rb_node *next = rb_next(&se->run_node);
+
+			se = next ? __node_2_se(next) : NULL;
+		}
 		best = se;
 		goto found;
 	}
@@ -4734,13 +4774,44 @@ static void clear_buddies(struct cfs_rq *cfs_rq, struct sched_entity *se)
 
 static __always_inline void return_cfs_rq_runtime(struct cfs_rq *cfs_rq);
 
-static void
+/*
+ * Returns false when the entity is kept queued instead, see DELAY_DEQUEUE.
+ */
+static bool
 dequeue_entity(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags)
 {
 	/*
 	 * Update run-time statistics of the 'current'.
 	 */
 	update_curr(cfs_rq);
+
+	clear_buddies(cfs_rq, se);
+
+	if (flags & DEQUEUE_DELAYED) {
+		SCHED_WARN_ON(!se->sched_delayed);
+	} else {
+		/*
+		 * A delayed task can get to run again without a wakeup, which a
+		 * task in a special state must never do; see DEQUEUE_SPECIAL.
+		 */
+		bool delay = (flags & DEQUEUE_SLEEP) &&
+			     !(flags & DEQUEUE_SPECIAL);
+
+		SCHED_WARN_ON(delay && se->sched_delayed);
+
+		/*
+		 * entity_eligible() says yes to every task that is not
+		 * delayed while ENFORCE_ELIGIBILITY is off, ask for the real
+		 * answer.
+		 */
+		if (sched_feat(DELAY_DEQUEUE) && delay && entity_is_task(se) &&
+		    !vruntime_eligible(cfs_rq, se->vruntime)) {
+			update_load_avg(se, 0);
+			update_entity_lag(cfs_rq, se);
+			se->sched_delayed = 1;
+			return false;
+		}
+	}
 
 	/*
 	 * When dequeuing a sched_entity, we must:
@@ -4754,8 +4825,6 @@ dequeue_entity(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags)
 	dequeue_entity_load_avg(cfs_rq, se);
 
 	update_stats_dequeue(cfs_rq, se, flags);
-
-	clear_buddies(cfs_rq, se);
 
 	update_entity_lag(cfs_rq, se);
 	if (sched_feat(PLACE_LAG_DECAY) && (flags & DEQUEUE_SLEEP))
@@ -4774,6 +4843,39 @@ dequeue_entity(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags)
 	return_cfs_rq_runtime(cfs_rq);
 
 	update_cfs_shares(se);
+
+	if (flags & DEQUEUE_DELAYED)
+		se->sched_delayed = 0;
+
+	return true;
+}
+
+/*
+ * Wake up a delayed task: it is still queued, so it only has to be put back
+ * in line. If its lag was clamped meanwhile, its position moves with it.
+ */
+static void requeue_delayed_entity(struct sched_entity *se)
+{
+	struct cfs_rq *cfs_rq = cfs_rq_of(se);
+
+	SCHED_WARN_ON(!se->sched_delayed);
+	SCHED_WARN_ON(!se->on_rq);
+
+	/* Bring the average up to now before the lag is measured. */
+	update_curr(cfs_rq);
+
+	if (update_entity_lag(cfs_rq, se)) {
+		cfs_rq->nr_running--;
+		if (se != cfs_rq->curr)
+			__dequeue_entity(cfs_rq, se);
+		place_entity(cfs_rq, se, 0);
+		if (se != cfs_rq->curr)
+			__enqueue_entity(cfs_rq, se);
+		cfs_rq->nr_running++;
+	}
+
+	update_load_avg(se, 0);
+	se->sched_delayed = 0;
 }
 
 static void
@@ -4793,9 +4895,12 @@ set_next_entity(struct cfs_rq *cfs_rq, struct sched_entity *se)
 		update_load_avg(se, UPDATE_TG);
 		/*
 		 * HACK, stash a copy of deadline at the point of pick in vlag,
-		 * which isn't used until dequeue.
+		 * which isn't used until dequeue. Not for a delayed task made
+		 * current again by set_curr_task() while it is going to
+		 * sleep: its vlag is still in use.
 		 */
-		se->vlag = se->deadline;
+		if (!se->sched_delayed)
+			se->vlag = se->deadline;
 	}
 
 	update_stats_curr_start(cfs_rq, se);
@@ -4815,21 +4920,39 @@ set_next_entity(struct cfs_rq *cfs_rq, struct sched_entity *se)
 	se->prev_sum_exec_runtime = se->sum_exec_runtime;
 }
 
+static bool dequeue_task_fair(struct rq *rq, struct task_struct *p, int flags);
+
 /*
  * Pick the next entity: the one with the earliest eligible virtual deadline,
  * unless a still eligible "next" buddy was nominated.
+ *
+ * A delayed task that comes out of the pick has had its turn while asleep:
+ * dequeue it for good and return NULL, the caller picks again.
  */
 static struct sched_entity *
 pick_next_entity(struct rq *rq, struct cfs_rq *cfs_rq)
 {
+	struct sched_entity *se;
+
 	/*
 	 * Enabling NEXT_BUDDY will affect latency but not fairness.
 	 */
 	if (sched_feat(NEXT_BUDDY) &&
-	    cfs_rq->next && entity_eligible(cfs_rq, cfs_rq->next))
+	    cfs_rq->next && entity_eligible(cfs_rq, cfs_rq->next)) {
+		/* set_next_buddy() skips delayed tasks */
+		SCHED_WARN_ON(cfs_rq->next->sched_delayed);
 		return cfs_rq->next;
+	}
 
-	return pick_eevdf(cfs_rq);
+	se = pick_eevdf(cfs_rq);
+	if (se->sched_delayed) {
+		dequeue_task_fair(rq, task_of(se), DEQUEUE_SLEEP | DEQUEUE_DELAYED);
+		/*
+		 * Must not reference @se again, see __block_task().
+		 */
+		return NULL;
+	}
+	return se;
 }
 
 static bool check_cfs_rq_runtime(struct cfs_rq *cfs_rq);
@@ -5836,12 +5959,18 @@ enqueue_task_fair(struct rq *rq, struct task_struct *p, int flags)
 				(uclamp_latency_sensitive(p) > 0) : 0;
 #endif
         int idle_h_nr_running = idle_policy(p->policy);
+	/*
+	 * A delayed task that is only moved (affinity, cgroup, nice) stays
+	 * asleep: uclamp, util_est and schedtune let go of it when it went
+	 * to sleep and take it back when it wakes up (ENQUEUE_DELAYED).
+	 */
+	bool asleep = p->se.sched_delayed && !(flags & ENQUEUE_DELAYED);
 
 #ifdef CONFIG_SCHED_WALT
 	p->misfit = !task_fits_max(p, rq->cpu);
 #endif
 
-        if (uclamp_can_ignore_uclamp_max(rq, p)) {
+        if (!asleep && uclamp_can_ignore_uclamp_max(rq, p)) {
                 uclamp_set_ignore_uclamp_max(p);
                 uclamp_rq_dec_id(rq, p, UCLAMP_MAX);
         }
@@ -5852,7 +5981,8 @@ enqueue_task_fair(struct rq *rq, struct task_struct *p, int flags)
 	 * Let's add the task's estimated utilization to the cfs_rq's
 	 * estimated utilization, before we update schedutil.
 	 */
-	util_est_enqueue(&rq->cfs, p);
+	if (!asleep)
+		util_est_enqueue(&rq->cfs, p);
 
 	/*
 	 * The code below (indirectly) updates schedutil which looks at
@@ -5870,7 +6000,8 @@ enqueue_task_fair(struct rq *rq, struct task_struct *p, int flags)
 	 * Thus, for the time being we go for the simple solution and boost
 	 * also for throttled RQs.
 	 */
-	schedtune_enqueue_task(p, cpu_of(rq));
+	if (!asleep)
+		schedtune_enqueue_task(p, cpu_of(rq));
 
 	/*
 	 * If in_iowait is set, the code below may not trigger any cpufreq
@@ -5879,6 +6010,17 @@ enqueue_task_fair(struct rq *rq, struct task_struct *p, int flags)
 	 */
 	if (p->in_iowait && prefer_idle)
 		cpufreq_update_util(rq, SCHED_CPUFREQ_IOWAIT);
+
+	/* The wakeup of a delayed task: it is still queued. */
+	if (flags & ENQUEUE_DELAYED) {
+		requeue_delayed_entity(se);
+		rq->cfs.h_nr_delayed--;
+		hrtick_update(rq);
+		return;
+	}
+
+	/* A delayed task is woken up above, never here. */
+	SCHED_WARN_ON(asleep && (flags & ENQUEUE_WAKEUP));
 
 	for_each_sched_entity(se) {
 		if (se->on_rq)
@@ -5928,6 +6070,9 @@ enqueue_task_fair(struct rq *rq, struct task_struct *p, int flags)
 			update_overutilized_status(rq);
 	}
 
+	if (asleep)
+		rq->cfs.h_nr_delayed++;
+
 	hrtick_update(rq);
 }
 
@@ -5945,6 +6090,8 @@ static bool dequeue_task_fair(struct rq *rq, struct task_struct *p, int flags)
 	int task_sleep = flags & DEQUEUE_SLEEP;
 	int idle_h_nr_running = idle_policy(p->policy);
 	bool was_sched_idle = sched_idle_rq(rq);
+	bool was_delayed = se->sched_delayed;
+	bool final = flags & DEQUEUE_DELAYED;
 
 	/*
 	 * The max clamp of a task that the uclamp_max filter ignores isn't
@@ -5960,12 +6107,25 @@ static bool dequeue_task_fair(struct rq *rq, struct task_struct *p, int flags)
 	 * the cfs_rq utilization to select a frequency.
 	 * Let's update schedtune here to ensure the boost value of the
 	 * current task is not more accounted for in the selection of the OPP.
+	 *
+	 * A delayed task left schedtune and util_est when it went to sleep.
 	 */
-	schedtune_dequeue_task(p, cpu_of(rq));
+	if (!was_delayed)
+		schedtune_dequeue_task(p, cpu_of(rq));
+	else
+		rq->cfs.h_nr_delayed--;
 
 	for_each_sched_entity(se) {
 		cfs_rq = cfs_rq_of(se);
-		dequeue_entity(cfs_rq, se, flags);
+		if (!dequeue_entity(cfs_rq, se, flags)) {
+			/*
+			 * Kept queued, see DELAY_DEQUEUE. It still counts as
+			 * queued everywhere, but not for util_est.
+			 */
+			rq->cfs.h_nr_delayed++;
+			util_est_dequeue(&rq->cfs, p, task_sleep);
+			return false;
+		}
 
 		/*
 		 * end evaluation on encountering a throttled cfs_rq
@@ -5992,6 +6152,7 @@ static bool dequeue_task_fair(struct rq *rq, struct task_struct *p, int flags)
 			break;
 		}
 		flags |= DEQUEUE_SLEEP;
+		flags &= ~(DEQUEUE_SPECIAL | DEQUEUE_DELAYED);
 	}
 
 	for_each_sched_entity(se) {
@@ -6016,8 +6177,22 @@ static bool dequeue_task_fair(struct rq *rq, struct task_struct *p, int flags)
 	if (unlikely(!was_sched_idle && sched_idle_rq(rq)))
 		rq->next_balance = jiffies;
 
-	util_est_dequeue(&rq->cfs, p, task_sleep);
+	if (!was_delayed)
+		util_est_dequeue(&rq->cfs, p, task_sleep);
+	else if (sched_feat(UTIL_EST) && !rq->cfs.nr_running)
+		/* Zero for an empty CPU, as util_est_dequeue() does. */
+		WRITE_ONCE(rq->cfs.avg.util_est.enqueued, 0);
 	hrtick_update(rq);
+
+	SCHED_WARN_ON(rq->cfs.h_nr_delayed > rq->cfs.h_nr_running);
+
+	/*
+	 * The final dequeue of a delayed task: it really blocks now. From
+	 * __block_task() on it belongs to whoever wakes it up, so this must
+	 * be the last access to @p.
+	 */
+	if (final)
+		__block_task(rq, p);
 
 	return true;
 }
@@ -7253,8 +7428,13 @@ wake_affine_idle(int this_cpu, int prev_cpu, int sync)
 	if (idle_cpu(this_cpu) && cpus_share_cache(this_cpu, prev_cpu))
 		return this_cpu;
 
-	if (sync && cpu_rq(this_cpu)->nr_running == 1)
-		return this_cpu;
+	if (sync) {
+		struct rq *rq = cpu_rq(this_cpu);
+
+		/* The waker is about to sleep; delayed tasks already are. */
+		if (rq->nr_running - rq->cfs.h_nr_delayed == 1)
+			return this_cpu;
+	}
 
 	return nr_cpumask_bits;
 }
@@ -9186,6 +9366,8 @@ static void set_next_buddy(struct sched_entity *se)
 	for_each_sched_entity(se) {
 		if (SCHED_WARN_ON(!se->on_rq))
 			return;
+		if (se->sched_delayed)
+			return;
 		cfs_rq_of(se)->next = se;
 	}
 }
@@ -9196,10 +9378,18 @@ static void set_next_buddy(struct sched_entity *se)
 static void check_preempt_wakeup(struct rq *rq, struct task_struct *p, int wake_flags)
 {
 	struct task_struct *curr = rq->curr;
-	struct sched_entity *se = &curr->se, *pse = &p->se;
+	struct sched_entity *se = &curr->se, *pse = &p->se, *nse;
 	struct cfs_rq *cfs_rq = task_cfs_rq(curr);
 
 	if (unlikely(se == pse))
+		return;
+
+	/*
+	 * A delayed task is woken up with ENQUEUE_DELAYED, which clears
+	 * sched_delayed first. One that is only moved is still asleep, and
+	 * queueing it ahead of others would break EEVDF.
+	 */
+	if (pse->sched_delayed)
 		return;
 
 	/*
@@ -9246,9 +9436,14 @@ static void check_preempt_wakeup(struct rq *rq, struct task_struct *p, int wake_
 	update_curr(cfs_rq);
 
 	/*
-	 * XXX pick_eevdf(cfs_rq) != se ?
+	 * A delayed task that comes out of the pick is dequeued for good, as
+	 * in pick_next_entity(). Look again without it, it could hide a wakee
+	 * that should preempt.
 	 */
-	if (pick_eevdf(cfs_rq) == pse)
+	while ((nse = pick_eevdf(cfs_rq))->sched_delayed)
+		dequeue_task_fair(rq, task_of(nse), DEQUEUE_SLEEP | DEQUEUE_DELAYED);
+
+	if (nse == pse)
 		goto preempt;
 
 	return;
@@ -9290,6 +9485,8 @@ again:
 			goto again;
 
 		se = pick_next_entity(rq, cfs_rq);
+		if (!se)
+			goto again;
 		cfs_rq = group_cfs_rq(se);
 	} while (cfs_rq);
 
@@ -9366,6 +9563,9 @@ done:
 	return p;
 
 idle:
+	/* Delayed tasks are queued, the pick dequeued them all. */
+	SCHED_WARN_ON(rq->cfs.h_nr_delayed);
+
 	update_misfit_status(NULL, rq);
 	new_tasks = idle_balance(rq, rf);
 
@@ -9725,11 +9925,15 @@ int can_migrate_task(struct task_struct *p, struct lb_env *env)
 
 	/*
 	 * We do not migrate tasks that are:
-	 * 1) throttled_lb_pair, or
-	 * 2) cannot be migrated to this CPU due to cpus_allowed, or
-	 * 3) running (obviously), or
-	 * 4) are cache-hot on their current CPU.
+	 * 1) asleep but still queued (DELAY_DEQUEUE), or
+	 * 2) throttled_lb_pair, or
+	 * 3) cannot be migrated to this CPU due to cpus_allowed, or
+	 * 4) running (obviously), or
+	 * 5) are cache-hot on their current CPU.
 	 */
+	if (p->se.sched_delayed)
+		return 0;
+
 	if (throttled_lb_pair(task_group(p), env->src_cpu, env->dst_cpu))
 		return 0;
 

@@ -37,6 +37,11 @@
  * run out. In an 8 CPU qemu, nice -10 doing 300us of work every 4ms next to
  * 4 hogs waited 350-400us on average for its wakeup without this and
  * 190-260us with it, about the same as on CFS.
+ *
+ * With DELAY_DEQUEUE on as well, this still covers what that leaves out:
+ * group entities, tasks that sleep in a special state, and delayed tasks
+ * that have to leave before their lag is paid off (class change, CPU going
+ * down, wait_task_inactive()).
  */
 #define SCHED_FEAT_PLACE_LAG_DECAY 1
 
@@ -58,6 +63,46 @@
  * for a phone.
  */
 #define SCHED_FEAT_RUN_TO_PARITY 0
+
+/*
+ * Delay the dequeue of a task that goes to sleep while it is not eligible,
+ * that is after it got more than its share. It stays queued and keeps
+ * competing, so its negative lag wears off at the rate the 0-lag point
+ * really moves. If it wakes up before that, it is just put back in line,
+ * without a dequeue, placement and enqueue. Once it is eligible again it
+ * can come out of the pick; then it is dequeued for good and the pick goes
+ * on.
+ *
+ * Only tasks are delayed, never group entities, and never tasks that sleep
+ * in a special state (stopped, traced, parked, dead). Eligibility is checked
+ * for real for delayed tasks, also with ENFORCE_ELIGIBILITY off: the EDF pick
+ * passes over a delayed task until it is eligible. Without that the task
+ * that just went to sleep would mostly still have the earliest deadline and
+ * be dequeued in the same pick, debt and all.
+ *
+ * While a task is delayed its lag can only shrink: tasks that join the
+ * queue can move the average back, but its debt never gets bigger than
+ * when it went to sleep. DELAY_ZERO also clips positive lag to 0 when it
+ * wakes up or leaves, so it gains nothing from waiting past the 0-lag point.
+ */
+#define SCHED_FEAT_DELAY_DEQUEUE 1
+#define SCHED_FEAT_DELAY_ZERO 1
+
+/*
+ * Wake a delayed task up through select_task_rq(), like a task that is not
+ * queued, instead of putting it back in line on the CPU it slept on. The
+ * wakeup is where EAS places a task: a delayed task that is only requeued
+ * stays where it is, on a busy or a little CPU, whatever its wakeup would
+ * have chosen. Tasks that cannot move, and tasks whose CPU runs their wakeup
+ * buddy, are still requeued in place.
+ *
+ * This is Mike Galbraith's v2 fix for the fio regression that delayed
+ * dequeue brought upstream, where wakees had lost the ability to migrate.
+ * It was not merged: on that server fio random writes got their speed back
+ * and random reads lost 10-15%. On a big.LITTLE phone the wakeup is what
+ * places a task on a little or a big CPU, so here it is on.
+ */
+#define SCHED_FEAT_DELAY_WAKE_SELECT 1
 
 /*
  * Prefer to schedule the task we woke last (assuming it failed

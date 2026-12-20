@@ -517,6 +517,8 @@ struct cfs_bandwidth { };
 struct cfs_rq {
 	struct load_weight load;
 	unsigned int nr_running, h_nr_running, idle_h_nr_running;
+	/* Delayed tasks among h_nr_running, only kept on the root cfs_rq: */
+	unsigned int h_nr_delayed;
 
 	s64 avg_vruntime;
 	u64 avg_load;

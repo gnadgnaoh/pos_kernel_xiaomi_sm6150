@@ -2258,6 +2258,13 @@ unsigned long wait_task_inactive(struct task_struct *p, long match_state)
 		 * just go back and repeat.
 		 */
 		rq = task_rq_lock(p, &rf);
+		/*
+		 * A delayed task is asleep but still queued: dequeue it now
+		 * instead of waiting for it to come out of a pick, which would
+		 * cost a 1 ms sleep below each time round.
+		 */
+		if (p->se.sched_delayed)
+			dequeue_task(rq, p, DEQUEUE_SLEEP | DEQUEUE_DELAYED);
 		trace_sched_wait_task(p);
 		running = task_running(rq, p);
 		queued = task_on_rq_queued(p);
@@ -2586,6 +2593,21 @@ static inline void ttwu_activate(struct rq *rq, struct task_struct *p, int en_fl
 }
 
 /*
+ * Wake up a task that went to sleep while the fair class kept it queued
+ * (DELAY_DEQUEUE). It did block: undo what __schedule() did for that, then
+ * put it back in line where it is.
+ */
+static inline void ttwu_requeue_delayed(struct rq *rq, struct task_struct *p)
+{
+	ttwu_iowait_end(p);
+	enqueue_task(rq, p, ENQUEUE_WAKEUP | ENQUEUE_NOCLOCK | ENQUEUE_DELAYED);
+
+	/* __schedule() called wq_worker_sleeping() for it. */
+	if (p->flags & PF_WQ_WORKER)
+		wq_worker_waking_up(p, cpu_of(rq));
+}
+
+/*
  * Mark the task runnable and perform wakeup-preemption.
  */
 static void ttwu_do_wakeup(struct rq *rq, struct task_struct *p, int wake_flags,
@@ -2643,6 +2665,25 @@ ttwu_do_activate(struct rq *rq, struct task_struct *p, int wake_flags,
 }
 
 /*
+ * Whether a delayed task should be woken up through select_task_rq() instead
+ * of being put back in line where it is, see DELAY_WAKE_SELECT. Not a task
+ * that cannot move, nor one whose CPU runs its wakeup buddy: those two are
+ * better off together.
+ */
+static inline bool ttwu_delayed_select(struct rq *rq, struct task_struct *p)
+{
+#ifdef CONFIG_SMP
+	if (!sched_feat(DELAY_WAKE_SELECT))
+		return false;
+
+	return rq->nr_running > 1 && p->nr_cpus_allowed > 1 &&
+	       rq->curr->last_wakee != p && p->last_wakee != rq->curr;
+#else
+	return false;
+#endif
+}
+
+/*
  * Called in case the task @p isn't fully descheduled from its runqueue,
  * in this case we must do a remote wakeup. Its a 'light' wakeup though,
  * since all we need to do is flip p->state to TASK_RUNNING, since
@@ -2658,9 +2699,22 @@ static int ttwu_remote(struct task_struct *p, int wake_flags)
 	if (task_on_rq_queued(p)) {
 		/* check_preempt_curr() may use rq clock */
 		update_rq_clock(rq);
+		if (p->se.sched_delayed) {
+			/*
+			 * Finish the dequeue and let try_to_wake_up() go on
+			 * with a full wakeup, which picks a CPU for it.
+			 */
+			if (ttwu_delayed_select(rq, p)) {
+				dequeue_task(rq, p, DEQUEUE_SLEEP | DEQUEUE_DELAYED |
+						    DEQUEUE_NOCLOCK);
+				goto out;
+			}
+			ttwu_requeue_delayed(rq, p);
+		}
 		ttwu_do_wakeup(rq, p, wake_flags, &rf);
 		ret = 1;
 	}
+out:
 	__task_rq_unlock(rq, &rf);
 
 	return ret;
@@ -3223,6 +3277,8 @@ static void try_to_wake_up_local(struct task_struct *p, struct rq_flags *rf)
 		ttwu_iowait_end(p);
 		ttwu_activate(rq, p, ENQUEUE_WAKEUP | ENQUEUE_NOCLOCK);
 		note_task_waking(p, wallclock);
+	} else if (p->se.sched_delayed) {
+		ttwu_requeue_delayed(rq, p);
 	}
 
 	ttwu_do_wakeup(rq, p, 0, rf);
@@ -3273,6 +3329,7 @@ static void __sched_fork(unsigned long clone_flags, struct task_struct *p)
 	p->se.vlag			= 0;
 	p->se.sleep_stamp		= 0;
 	p->se.rel_deadline		= 0;
+	p->se.sched_delayed		= 0;
 	p->se.slice			= sysctl_sched_base_slice;
 	p->last_sleep_ts		= 0;
 	p->boost                = 0;
@@ -4990,6 +5047,13 @@ void rt_mutex_setprio(struct task_struct *p, struct task_struct *pi_task)
 		queue_flag &= ~DEQUEUE_MOVE;
 
 	prev_class = p->sched_class;
+	/*
+	 * A delayed task that is boosted out of the fair class is dequeued
+	 * for good first: no other class knows about delayed tasks.
+	 * rt_prio() covers the deadline prios too.
+	 */
+	if (p->se.sched_delayed && rt_prio(prio))
+		dequeue_task(rq, p, DEQUEUE_SLEEP | DEQUEUE_DELAYED | DEQUEUE_NOCLOCK);
 	queued = task_on_rq_queued(p);
 	running = task_current(rq, p);
 	if (queued)
@@ -5506,6 +5570,13 @@ change:
 		if (new_effective_prio == oldprio)
 			queue_flags &= ~DEQUEUE_MOVE;
 	}
+
+	/*
+	 * Same as in rt_mutex_setprio(): a delayed task that leaves the fair
+	 * class is dequeued for good first.
+	 */
+	if (p->se.sched_delayed && (dl_policy(policy) || rt_policy(policy)))
+		dequeue_task(rq, p, DEQUEUE_SLEEP | DEQUEUE_DELAYED | DEQUEUE_NOCLOCK);
 
 	queued = task_on_rq_queued(p);
 	running = task_current(rq, p);
@@ -7032,6 +7103,28 @@ static void attach_tasks(struct list_head *tasks, struct rq *rq)
 }
 
 /*
+ * Dequeue for good the tasks that went to sleep on @rq while still queued
+ * (DELAY_DEQUEUE). They are asleep and need not move; what is left are the
+ * runnable tasks, and the pick in migrate_tasks() never sees a delayed one,
+ * so it cannot end up with the idle task.
+ */
+static void flush_delayed_tasks(struct rq *rq)
+{
+	struct task_struct *p, *n;
+
+	if (!rq->cfs.h_nr_delayed)
+		return;
+
+	list_for_each_entry_safe(p, n, &rq->cfs_tasks, se.group_node) {
+		if (p->se.sched_delayed)
+			dequeue_task(rq, p, DEQUEUE_SLEEP | DEQUEUE_DELAYED |
+					    DEQUEUE_NOCLOCK);
+	}
+
+	SCHED_WARN_ON(rq->cfs.h_nr_delayed);
+}
+
+/*
  * Migrate all tasks (not pinned if pinned argument say so) from the rq,
  * sleeping tasks will be migrated by try_to_wake_up()->select_task_rq().
  *
@@ -7071,6 +7164,9 @@ static void migrate_tasks(struct rq *dead_rq, struct rq_flags *rf,
 	update_rq_clock(rq);
 
 	for (;;) {
+		/* rq->lock may have been dropped: do it on every round. */
+		flush_delayed_tasks(rq);
+
 		/*
 		 * There's this thread running, bail when that's the only
 		 * remaining thread.
