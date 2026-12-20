@@ -1697,12 +1697,20 @@ extern const u32 sched_prio_to_wmult[40];
  * ENQUEUE_MIGRATED  - the task was migrated during wakeup
  * ENQUEUE_INITIAL   - place a new task (EEVDF: half a slice to start with)
  *
+ * DEQUEUE_SPECIAL   - the task sleeps in a special state (stopped, traced,
+ *                     parked, dead) and must leave the runqueue right away
+ * DEQUEUE_DELAYED   - finish the dequeue of a task that went to sleep while
+ *                     not eligible and was kept queued (DELAY_DEQUEUE)
+ * ENQUEUE_DELAYED   - wake such a task up while it is still queued
+ *
  */
 
 #define DEQUEUE_SLEEP		0x01
 #define DEQUEUE_SAVE		0x02 /* matches ENQUEUE_RESTORE */
 #define DEQUEUE_MOVE		0x04 /* matches ENQUEUE_MOVE */
 #define DEQUEUE_NOCLOCK		0x08 /* matches ENQUEUE_NOCLOCK */
+#define DEQUEUE_SPECIAL		0x100
+#define DEQUEUE_DELAYED		0x200 /* matches ENQUEUE_DELAYED */
 
 #define ENQUEUE_WAKEUP		0x01
 #define ENQUEUE_RESTORE		0x02
@@ -1717,6 +1725,49 @@ extern const u32 sched_prio_to_wmult[40];
 #define ENQUEUE_MIGRATED	0x00
 #endif
 #define ENQUEUE_INITIAL		0x80
+#define ENQUEUE_DELAYED		0x200
+
+/*
+ * The last step of a task going to sleep: from here on it is off the runqueue.
+ * __schedule() does this right away unless the fair class kept the task queued
+ * (DELAY_DEQUEUE); then it happens when that dequeue is finished, possibly from
+ * the pick of another task.
+ */
+static inline void __block_task(struct rq *rq, struct task_struct *p)
+{
+	if (p->sched_contributes_to_load)
+		rq->nr_uninterruptible++;
+
+	/*
+	 * The moment this write goes through, ttwu() can swoop in and migrate
+	 * this task, rendering our rq->lock ineffective.
+	 *
+	 * __schedule()				try_to_wake_up()
+	 *   LOCK rq->lock			  LOCK p->pi_lock
+	 *   pick_next_task()
+	 *     pick_next_task_fair()
+	 *       pick_next_entity()
+	 *         dequeue_task_fair()
+	 *           __block_task()
+	 *             RELEASE p->on_rq = 0	  if (p->on_rq && ...)
+	 *					    break;
+	 *
+	 *					  ACQUIRE (after ctrl-dep)
+	 *
+	 *					  cpu = select_task_rq();
+	 *					  set_task_cpu(p, cpu);
+	 *					  ttwu_queue()
+	 *					    ttwu_do_activate()
+	 *					      LOCK rq->lock
+	 *					      activate_task()
+	 *					        STORE p->on_rq = 1
+	 *   UNLOCK rq->lock
+	 *
+	 * Callers must ensure to not reference @p after this -- we no longer
+	 * own it.
+	 */
+	smp_store_release(&p->on_rq, 0);
+}
 
 #define RETRY_TASK		((void *)-1UL)
 
@@ -1728,7 +1779,7 @@ struct sched_class {
 #endif
 
 	void (*enqueue_task) (struct rq *rq, struct task_struct *p, int flags);
-	void (*dequeue_task) (struct rq *rq, struct task_struct *p, int flags);
+	bool (*dequeue_task) (struct rq *rq, struct task_struct *p, int flags);
 	void (*yield_task) (struct rq *rq);
 	bool (*yield_to_task) (struct rq *rq, struct task_struct *p, bool preempt);
 
@@ -1976,7 +2027,7 @@ static inline void rq_last_tick_reset(struct rq *rq)
 }
 
 extern void activate_task(struct rq *rq, struct task_struct *p, int flags);
-extern void deactivate_task(struct rq *rq, struct task_struct *p, int flags);
+extern bool deactivate_task(struct rq *rq, struct task_struct *p, int flags);
 
 extern void check_preempt_curr(struct rq *rq, struct task_struct *p, int flags);
 
