@@ -1150,7 +1150,7 @@ inline void uclamp_rq_dec_id(struct rq *rq, struct task_struct *p,
 	}
 }
 
-static inline void uclamp_rq_inc(struct rq *rq, struct task_struct *p)
+static inline void uclamp_rq_inc(struct rq *rq, struct task_struct *p, int flags)
 {
 	enum uclamp_id clamp_id;
 
@@ -1164,6 +1164,10 @@ static inline void uclamp_rq_inc(struct rq *rq, struct task_struct *p)
 		return;
 
 	if (unlikely(!p->sched_class->uclamp_enabled))
+		return;
+
+	/* Only inc the delayed task which is being woken up. */
+	if (p->se.sched_delayed && !(flags & ENQUEUE_DELAYED))
 		return;
 
 	for_each_clamp_id(clamp_id)
@@ -1188,6 +1192,10 @@ static inline void uclamp_rq_dec(struct rq *rq, struct task_struct *p)
 		return;
 
 	if (unlikely(!p->sched_class->uclamp_enabled))
+		return;
+
+	/* A delayed task gave up its clamps when it went to sleep. */
+	if (p->se.sched_delayed)
 		return;
 
 	for_each_clamp_id(clamp_id)
@@ -1506,7 +1514,7 @@ static void __init init_uclamp(void)
 }
 
 #else /* CONFIG_UCLAMP_TASK */
-static inline void uclamp_rq_inc(struct rq *rq, struct task_struct *p) { }
+static inline void uclamp_rq_inc(struct rq *rq, struct task_struct *p, int flags) { }
 static inline void uclamp_rq_dec(struct rq *rq, struct task_struct *p) { }
 static inline int uclamp_validate(struct task_struct *p,
 				  const struct sched_attr *attr)
@@ -1525,34 +1533,53 @@ static inline void enqueue_task(struct rq *rq, struct task_struct *p, int flags)
 	if (!(flags & ENQUEUE_NOCLOCK))
 		update_rq_clock(rq);
 
-	if (!(flags & ENQUEUE_RESTORE)) {
+	/* A task that is moved while delayed stays asleep. */
+	if (!(flags & ENQUEUE_RESTORE) &&
+	    (!p->se.sched_delayed || (flags & ENQUEUE_DELAYED))) {
 		sched_info_queued(rq, p);
 		psi_enqueue(p, flags & ENQUEUE_WAKEUP);
 	}
 
-	uclamp_rq_inc(rq, p);
+	uclamp_rq_inc(rq, p, flags);
 	p->sched_class->enqueue_task(rq, p, flags);
 	walt_update_last_enqueue(p);
 	trace_sched_enq_deq_task(p, 1, cpumask_bits(&p->cpus_allowed)[0]);
 }
 
-static inline void dequeue_task(struct rq *rq, struct task_struct *p, int flags)
+/*
+ * Returns false when the fair class kept a sleeping task queued
+ * (DELAY_DEQUEUE). The caller must then leave p->on_rq alone.
+ */
+static inline bool dequeue_task(struct rq *rq, struct task_struct *p, int flags)
 {
+	bool ret;
+
 	if (!(flags & DEQUEUE_NOCLOCK))
 		update_rq_clock(rq);
 
-	if (!(flags & DEQUEUE_SAVE)) {
+	/* A delayed task was accounted as sleeping already. */
+	if (!(flags & DEQUEUE_SAVE) && !p->se.sched_delayed) {
 		sched_info_dequeued(rq, p);
 		psi_dequeue(p, flags & DEQUEUE_SLEEP);
 	}
 
+	trace_sched_enq_deq_task(p, 0, cpumask_bits(&p->cpus_allowed)[0]);
+
+	/*
+	 * Must be before ->dequeue_task() because ->dequeue_task() can 'fail'
+	 * and mark the task ->sched_delayed.
+	 */
 	uclamp_rq_dec(rq, p);
-	p->sched_class->dequeue_task(rq, p, flags);
+	/*
+	 * After a DEQUEUE_DELAYED dequeue @p belongs to whoever wakes it up,
+	 * see __block_task(); nothing below may touch it.
+	 */
+	ret = p->sched_class->dequeue_task(rq, p, flags);
 #ifdef CONFIG_SCHED_WALT
 	if (p == rq->ed_task)
 		early_detection_notify(rq, sched_ktime_clock());
 #endif
-	trace_sched_enq_deq_task(p, 0, cpumask_bits(&p->cpus_allowed)[0]);
+	return ret;
 }
 
 void activate_task(struct rq *rq, struct task_struct *p, int flags)
@@ -1563,12 +1590,12 @@ void activate_task(struct rq *rq, struct task_struct *p, int flags)
 	enqueue_task(rq, p, flags);
 }
 
-void deactivate_task(struct rq *rq, struct task_struct *p, int flags)
+bool deactivate_task(struct rq *rq, struct task_struct *p, int flags)
 {
 	if (flags & DEQUEUE_SLEEP)
 		clear_ed_task(p, rq);
 
-	dequeue_task(rq, p, flags);
+	return dequeue_task(rq, p, flags);
 }
 
 /*
@@ -2536,6 +2563,18 @@ ttwu_stat(struct task_struct *p, int cpu, int wake_flags)
 		schedstat_inc(p->se.statistics.nr_wakeups_sync);
 }
 
+/*
+ * Undo the I/O wait accounting __schedule() did when @p went to sleep, on the
+ * CPU it was charged to: a delayed task can be moved before it is woken.
+ */
+static inline void ttwu_iowait_end(struct task_struct *p)
+{
+	if (p->in_iowait) {
+		delayacct_blkio_end(p);
+		atomic_dec(&cpu_rq(p->iowait_cpu)->nr_iowait);
+	}
+}
+
 static inline void ttwu_activate(struct rq *rq, struct task_struct *p, int en_flags)
 {
 	activate_task(rq, p, en_flags);
@@ -2597,10 +2636,7 @@ ttwu_do_activate(struct rq *rq, struct task_struct *p, int wake_flags,
 		en_flags |= ENQUEUE_MIGRATED;
 	else
 #endif
-	if (p->in_iowait) {
-		delayacct_blkio_end(p);
-		atomic_dec(&task_rq(p)->nr_iowait);
-	}
+	ttwu_iowait_end(p);
 
 	ttwu_activate(rq, p, en_flags);
 	ttwu_do_wakeup(rq, p, wake_flags, rf);
@@ -3111,10 +3147,7 @@ try_to_wake_up(struct task_struct *p, unsigned int state, int wake_flags,
 	cpu = select_task_rq(p, p->wake_cpu, SD_BALANCE_WAKE, wake_flags,
 			     sibling_count_hint);
 	if (task_cpu(p) != cpu) {
-		if (p->in_iowait) {
-			delayacct_blkio_end(p);
-			atomic_dec(&task_rq(p)->nr_iowait);
-		}
+		ttwu_iowait_end(p);
 
 		wake_flags |= WF_MIGRATED;
 		psi_ttwu_dequeue(p);
@@ -3187,10 +3220,7 @@ static void try_to_wake_up_local(struct task_struct *p, struct rq_flags *rf)
 		update_task_ravg(rq->curr, rq, TASK_UPDATE, wallclock, 0);
 		update_task_ravg(p, rq, TASK_WAKE, wallclock, 0);
 
-		if (p->in_iowait) {
-			delayacct_blkio_end(p);
-			atomic_dec(&rq->nr_iowait);
-		}
+		ttwu_iowait_end(p);
 		ttwu_activate(rq, p, ENQUEUE_WAKEUP | ENQUEUE_NOCLOCK);
 		note_task_waking(p, wallclock);
 	}
@@ -4534,13 +4564,33 @@ static void __sched notrace __schedule(bool preempt)
 		if (unlikely(signal_pending_state(prev_state, prev))) {
 			prev->state = TASK_RUNNING;
 		} else {
+			int flags = DEQUEUE_SLEEP | DEQUEUE_NOCLOCK;
+
 			prev->sched_contributes_to_load =
 				(prev_state & TASK_UNINTERRUPTIBLE) &&
 				!(prev_state & TASK_NOLOAD) &&
 				!(prev->flags & PF_FROZEN);
 
-			if (prev->sched_contributes_to_load)
-				rq->nr_uninterruptible++;
+			/*
+			 * Account the I/O wait now, in the task's own context,
+			 * as it commits to sleeping. The fair class may keep it
+			 * queued for a while (DELAY_DEQUEUE) or it may be woken
+			 * before it ever leaves the runqueue, and the final
+			 * dequeue can run in the context of another task. ttwu
+			 * undoes this on the CPU recorded here.
+			 */
+			if (prev->in_iowait) {
+				prev->iowait_cpu = cpu;
+				atomic_inc(&rq->nr_iowait);
+				delayacct_blkio_start();
+			}
+
+			/*
+			 * Special states do not use the wait-loop pattern and
+			 * must not be woken spuriously: no delayed dequeue.
+			 */
+			if (unlikely(is_special_task_state(prev_state)))
+				flags |= DEQUEUE_SPECIAL;
 
 			/*
 			 * __schedule()			ttwu()
@@ -4553,13 +4603,8 @@ static void __sched notrace __schedule(bool preempt)
 			 *
 			 * After this, schedule() must not care about p->state any more.
 			 */
-			deactivate_task(rq, prev, DEQUEUE_SLEEP | DEQUEUE_NOCLOCK);
-			prev->on_rq = 0;
-
-			if (prev->in_iowait) {
-				atomic_inc(&rq->nr_iowait);
-				delayacct_blkio_start();
-			}
+			if (deactivate_task(rq, prev, flags))
+				__block_task(rq, prev);
 
 			/*
 			 * If a worker went to sleep, notify and ask workqueue
