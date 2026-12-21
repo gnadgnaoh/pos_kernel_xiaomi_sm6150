@@ -624,6 +624,17 @@ static __latent_entropy int dup_mmap(struct mm_struct *mm,
 		retval = -EINTR;
 		goto fail_uprobe_end;
 	}
+	/*
+	 * Speculative page faults do not take mmap_sem. Without this, another
+	 * thread of the parent could break COW on a page that
+	 * copy_page_range() has already copied, while its writes to the vmas
+	 * that are not copied yet still reach the child. The child would then
+	 * see later writes of that thread but miss earlier ones. Mark every
+	 * vma as changing until the copy and the TLB flush are done, so that
+	 * speculative faults back off and wait for mmap_sem instead.
+	 */
+	for (mpnt = oldmm->mmap; mpnt; mpnt = mpnt->vm_next)
+		vm_raw_write_begin(mpnt);
 	flush_cache_dup_mm(oldmm);
 	uprobe_dup_mmap(oldmm, mm);
 	/*
@@ -740,6 +751,8 @@ static __latent_entropy int dup_mmap(struct mm_struct *mm,
 out:
 	up_write(&mm->mmap_sem);
 	flush_tlb_mm(oldmm);
+	for (mpnt = oldmm->mmap; mpnt; mpnt = mpnt->vm_next)
+		vm_raw_write_end(mpnt);
 	up_write(&oldmm->mmap_sem);
 	dup_userfaultfd_complete(&uf);
 fail_uprobe_end:
@@ -2692,7 +2705,7 @@ static int unshare_fs(unsigned long unshare_flags, struct fs_struct **new_fsp)
 		return 0;
 
 	/* don't need lock here; in the worst case we'll do useless copy */
-	if (fs->users == 1)
+	if (!(unshare_flags & CLONE_NEWNS) && fs->users == 1)
 		return 0;
 
 	*new_fsp = copy_fs_struct(fs);

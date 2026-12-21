@@ -1778,14 +1778,21 @@ static int snd_timer_user_params(struct file *file,
 	struct snd_timer *t;
 	int err;
 
+	mutex_lock(&register_mutex);
 	tu = file->private_data;
-	if (!tu->timeri)
-		return -EBADFD;
+	if (!tu->timeri) {
+		err = -EBADFD;
+		goto _unlock;
+	}
 	t = tu->timeri->timer;
-	if (!t)
-		return -EBADFD;
-	if (copy_from_user(&params, _params, sizeof(params)))
-		return -EFAULT;
+	if (!t) {
+		err = -EBADFD;
+		goto _unlock;
+	}
+	if (copy_from_user(&params, _params, sizeof(params))) {
+		err = -EFAULT;
+		goto _unlock;
+	}
 	if (!(t->hw.flags & SNDRV_TIMER_HW_SLAVE)) {
 		u64 resolution;
 
@@ -1867,7 +1874,9 @@ static int snd_timer_user_params(struct file *file,
 	err = 0;
  _end:
 	if (copy_to_user(_params, &params, sizeof(params)))
-		return -EFAULT;
+		err = -EFAULT;
+ _unlock:
+	mutex_unlock(&register_mutex);
 	return err;
 }
 
